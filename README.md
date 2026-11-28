@@ -42,7 +42,7 @@ There is also a command-line front end:
 |---|---|
 | Clips | video/audio files (`avformat`), images (`qimage`/`pixbuf`), color clips, speed changes (`timewarp`), nested sequences, rotated phone video |
 | Timeline | tracks, blanks, track mute/hide, clip/track/master effects, effect in/out, keyframes (all MLT interpolation types) |
-| Video effects | Brightness, Contrast, Saturation (frei0r), Exposure, Color Levels, Fade from/to black, Transform (`qtblend`), Crop/Scale/Tilt (frei0r `scale0tilt`), Horizontal/Vertical flip, Gaussian blur |
+| Video effects | Brightness, Contrast, Saturation (frei0r), Exposure, Color Levels, Fade from/to black, Transform (`qtblend`), Crop/Scale/Tilt (frei0r `scale0tilt`), Horizontal/Vertical flip, Gaussian blur, Color Overlay (`avfilter.colorize`), Outline |
 | Transitions | Composite & Transform (`qtblend`, all Qt blend modes), Composite / Wipe (`composite`), Dissolve / Wipe (`luma`, including luma files) |
 | Audio | Volume / Gain / Fade in / Fade out / Mute, Pan / Balance, Mono, Channel copy, Deesser, audio crossfades and track mixing |
 | Output | H.264 / HEVC / AV1 via NVENC, MP4 / MKV / MOV, AAC audio, custom resolution and frame rate, whole timeline or timeline zone |
@@ -61,6 +61,8 @@ never approximated silently. Title clips (`kdenlivetitle`) are not supported yet
 | frei0r brightness / contrast / saturation, exposure, color levels | 46–54 dB |
 | keyframed Transform with rotation and opacity | 44 dB |
 | Crop, Scale and Tilt (crops, zooms, shrinks, keyframes) | 45–64 dB |
+| Color Overlay on video / after Transform | bit-exact / 53 dB |
+| Outline (around a rotated or semi-transparent picture) | 45 dB |
 | Deesser audio | bit-exact |
 | real project (`Romance.kdenlive`, 5 chained color effects) | 58 dB |
 

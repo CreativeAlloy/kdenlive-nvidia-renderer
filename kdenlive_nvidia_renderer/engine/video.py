@@ -149,6 +149,7 @@ class VideoExecutor:
             img = gpu.yuv420_to_rgba(gpu_raw, req.out_w, req.out_h, reader.is16, v.colorspace, v.full_range)
             layer = self._orient(img, v)
             layer.fmt = "yuv"
+            layer.colorspace = v.colorspace
             return layer
         if svc == "kdenlivetitle":
             ctx.warn("Title clips are not supported yet and are left out of the render")
@@ -181,7 +182,8 @@ class VideoExecutor:
             cached = self._orient(img, v)
             self._images[path] = cached
         # effects modify layers in place, so hand out a copy
-        return Layer(cached.img.copy(), cached.dar)
+        # MLT's image producers leave the frame colorspace unset: swscale then uses BT.601
+        return Layer(cached.img.copy(), cached.dar, colorspace=601)
 
     def _decode_size(self, node: ClipNode, v) -> tuple[int, int]:
         """Decode at the size the picture is displayed at (never larger than native)."""

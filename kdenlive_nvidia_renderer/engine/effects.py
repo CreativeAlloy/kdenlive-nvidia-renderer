@@ -40,6 +40,7 @@ class Layer:
     dar: float
     canvas: bool = False
     fmt: str = "rgba"      # what MLT would hold this picture as: "yuv" or "rgba"
+    colorspace: int | None = None   # the MLT frame's "colorspace" property (None: profile's)
 
     @property
     def w(self):
@@ -187,9 +188,12 @@ def vfilter(*names, rgba=True):
     """Register a video filter. ``rgba``: MLT runs it on an RGBA image (format switches)."""
     def deco(fn):
         def wrapped(ctx, layer, use):
+            cs = layer.colorspace
             out = fn(ctx, layer, use)
-            if rgba and out is not None:
-                out.fmt = "rgba"
+            if out is not None:
+                if rgba:
+                    out.fmt = "rgba"
+                out.colorspace = cs      # frame properties survive the filter
             return out
         for n in names:
             VIDEO_FILTERS[n] = wrapped
@@ -289,6 +293,68 @@ def f_av_colorlevels(ctx, layer, use):
     gpu.apply_lut3(layer.img, np.stack(luts[:3]))
     if not np.array_equal(luts[3], np.arange(256)):
         gpu.apply_alpha_lut(layer.img, luts[3])
+    return layer
+
+
+def _colorize_codes(hue: float, sat: float, light: float, depth: int = 8) -> tuple[int, int, int]:
+    """hsl2rgb() + rgb2yuv() of FFmpeg's vf_colorize (float HSL maths, double YUV maths, truncation)."""
+    f32 = np.float32
+    h, s, l = f32(hue) / f32(360.0), f32(sat), f32(light)
+
+    def hue2rgb(p, q, t):
+        if t < 0:
+            t = f32(t + f32(1))
+        if t > 1:
+            t = f32(t - f32(1))
+        if t < f32(1) / f32(6):
+            return f32(p + (q - p) * f32(6) * t)
+        if t < f32(0.5):
+            return q
+        if t < f32(2) / f32(3):
+            return f32(p + (q - p) * (f32(2) / f32(3) - t) * f32(6))
+        return p
+
+    if s == 0:
+        r = g = b = l
+    else:
+        q = f32(l * (f32(1) + s)) if l < 0.5 else f32(l + s - l * s)
+        p = f32(f32(2) * l - q)
+        third = f32(1) / f32(3)
+        r, g, b = hue2rgb(p, q, f32(h + third)), hue2rgb(p, q, h), hue2rgb(p, q, f32(h - third))
+    r, g, b = float(r), float(g), float(b)
+    m = (1 << depth) - 1
+    y = ((0.21260 * 219.0 / 255.0) * r + (0.71520 * 219.0 / 255.0) * g + (0.07220 * 219.0 / 255.0) * b) * m
+    u = (-(0.11457 * 224.0 / 255.0) * r - (0.38543 * 224.0 / 255.0) * g + (0.50000 * 224.0 / 255.0) * b + 0.5) * m
+    v = ((0.50000 * 224.0 / 255.0) * r - (0.45415 * 224.0 / 255.0) * g - (0.04585 * 224.0 / 255.0) * b + 0.5) * m
+    return int(y), int(u), int(v)
+
+
+@vfilter("avfilter.colorize", rgba=False)
+def f_av_colorize(ctx, layer, use):
+    """Color Overlay (FFmpeg colorize): luma kept (or mixed with the colour's), chroma replaced."""
+    def opt(name, default, hi=1.0):
+        # out-of-range values are rejected by av_opt_set(), leaving the filter's default
+        x = p_double(ctx, use, name, default)
+        return x if 0.0 <= x <= hi else default
+    codes = _colorize_codes(opt("av.hue", 0.0, 360.0), opt("av.saturation", 0.5), opt("av.lightness", 0.5))
+    mix = opt("av.mix", 1.0)
+    # An RGBA frame goes through swscale (rgba -> yuva444p -> rgba) with the frame's colorspace
+    # (BT.601 for untagged frames such as images).
+    cs = layer.colorspace or ctx.colorspace
+    gpu.colorize(layer.img, codes, mix, cs, quant=layer.fmt != "yuv")
+    return layer
+
+
+@vfilter("outline")
+def f_outline(ctx, layer, use):
+    """MLT Outline: stroke along the edges of the alpha channel, drawn behind the picture."""
+    v = _prop(use, "color")
+    color = animation(v, ctx.fps, use.length).get_color(use.position) if v else (255, 255, 255, 255)
+    # MLT hands the filter the frame-sized picture, letterbox padding transparent, so the
+    # picture's own borders are alpha edges too.
+    layer = canvas_layer(ctx, to_canvas(ctx, layer))
+    thickness = p_double(ctx, use, "thickness", 4.0) * layer_scale(ctx, layer)
+    layer.img = gpu.outline(layer.img, thickness, color)
     return layer
 
 

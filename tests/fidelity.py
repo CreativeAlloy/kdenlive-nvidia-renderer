@@ -122,6 +122,25 @@ CASES.update({
 })
 
 
+def colorize(fid="f9", hue="214", sat="0.91", light="0.102564", mix="1"):
+    return filt(fid, "avfilter.colorize", av__hue=K + hue, av__saturation=K + sat,
+                av__lightness=K + light, av__mix=K + mix)
+
+
+def shrink(fid="f0", rect="320 180 640 360 1", rotation="0"):
+    return filt(fid, "qtblend", rect=rect, rotation=rotation, rotate_center="1", compositing="0", distort="0")
+
+
+CASES.update({
+    "colorize": lambda: project([(0, N - 1, colorize())]),
+    "colorize_mix": lambda: project([(0, N - 1, colorize(hue="40", sat="0.6", light="0.7", mix="0.4"))]),
+    "colorize_rgba": lambda: project([(0, N - 1, shrink(rect="-100 -60 1480 840 1") + colorize())]),
+    "shrink_rot": lambda: project([(0, N - 1, shrink(rotation="20"))]),
+    "outline": lambda: project([(0, N - 1, shrink(rotation="20") + filt("f9", "outline", color=K + "0xffffffff", thickness="20"))]),
+    "outline_red": lambda: project([(0, N - 1, shrink(rect="200 100 500 300 0.7") + filt("f9", "outline", color=K + "0xff2010ff", thickness="6.5"))]),
+})
+
+
 def host(cmd, **kw):
     return subprocess.run(cmd, **kw)
 

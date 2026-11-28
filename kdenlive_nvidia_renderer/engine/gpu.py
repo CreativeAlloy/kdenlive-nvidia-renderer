@@ -226,6 +226,73 @@ __global__ void brightness_yuv(float* img, int n, int m, float kr, float kb)
     p[0] = ro; p[2] = bo; p[1] = (yn - kr * ro - kb * bo) / kg;
 }
 
+// FFmpeg colorize: keep (optionally mixed) luma, replace chroma with constant codes.
+// The picture goes through YUV with coefficients kr/kb; quant=1 models an 8-bit RGBA frame
+// (MLT rgba -> swscale -> yuva444p -> colorize -> rgba).
+__global__ void colorize(float* img, int n, float kr, float kb, float yv, float u8, float v8,
+                         float mix, int quant)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float* p = img + 4 * i;
+    float kg = 1.f - kr - kb;
+    float r = p[0], g = p[1], b = p[2];
+    if (quant) { r = q8(r) * (1.f / 255.f); g = q8(g) * (1.f / 255.f); b = q8(b) * (1.f / 255.f); }
+    int y8 = max(0, min(255, __float2int_rn(16.f + 219.f * (kr * r + kg * g + kb * b))));
+    if (mix != 1.f) y8 = (int)(yv + ((float)y8 - yv) * mix);      // lerpf, stored to uint8
+    float yn = (y8 - 16.f) / 219.f, cb = (u8 - 128.f) / 224.f, cr = (v8 - 128.f) / 224.f;
+    float ro = yn + 2.f * (1.f - kr) * cr;
+    float bo = yn + 2.f * (1.f - kb) * cb;
+    float go = (yn - kr * ro - kb * bo) / kg;
+    if (quant) {
+        ro = q8(ro) * (1.f / 255.f); go = q8(go) * (1.f / 255.f); bo = q8(bo) * (1.f / 255.f);
+    }
+    p[0] = ro; p[1] = go; p[2] = bo;
+}
+
+// MLT 'outline' (plusgpl): max alpha over a disc around each pixel (centre excluded,
+// x clamped to the edge, rows outside the picture skipped), then
+// out = a * src + (1 - a) * (outer_alpha * colour), every channel incl. alpha, truncated to 8 bit.
+__global__ void outline(const float* src, const unsigned char* a8, float* dst, int w, int h,
+                        int R, int R2, float cr, float cg, float cb, float ca)
+{
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= w || y >= h) return;
+    const float* s = src + 4 * (y * w + x);
+    float* d = dst + 4 * (y * w + x);
+    int sa = a8[y * w + x];
+    int s0 = q8(s[0]), s1 = q8(s[1]), s2 = q8(s[2]);
+    const float k = 1.f / 255.f;
+    if (sa == 255) {           // fully opaque: output == input
+        d[0] = s0 * k; d[1] = s1 * k; d[2] = s2 * k; d[3] = 1.f;
+        return;
+    }
+    int oa = 0;
+    for (int dy = -R; dy <= R && oa < 255; ++dy) {
+        int sy = y + dy;
+        if (sy < 0 || sy >= h) continue;
+        int dy2 = dy * dy;
+        int m = R2 - dy2;
+        if (m < 0) continue;
+        int dxm = (int)sqrtf((float)m);
+        while (dxm * dxm > m) --dxm;
+        while ((dxm + 1) * (dxm + 1) <= m) ++dxm;
+        if (dxm > R) dxm = R;
+        const unsigned char* row = a8 + sy * w;
+        for (int dx = -dxm; dx <= dxm; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            int v = row[min(max(x + dx, 0), w - 1)];
+            if (v > oa) oa = v;
+        }
+    }
+    float a = sa * k, oaf = oa * k, om = 1.f - a;
+    d[0] = floorf(a * s0 + om * (oaf * cr)) * k;
+    d[1] = floorf(a * s1 + om * (oaf * cg)) * k;
+    d[2] = floorf(a * s2 + om * (oaf * cb)) * k;
+    d[3] = floorf(a * sa + om * (oaf * ca)) * k;
+}
+
 // Generic 3x4 colour matrix on 0..1 values (used by hue/eq style effects)
 __global__ void color_matrix(float* img, int n, const float* m)
 {
@@ -621,6 +688,29 @@ def brightness_yuv(img: cp.ndarray, level: float, colorspace: int = 709):
     grid, block = _grid1(n)
     _k("brightness_yuv")(grid, block, (img, np.int32(n), np.int32(int(level * 65536)),
                                        np.float32(kr), np.float32(kb)))
+
+
+def colorize(img: cp.ndarray, yuv: tuple[int, int, int], mix: float, colorspace: int, quant: bool):
+    """FFmpeg colorize on ``img`` in place; ``yuv`` are the filter's 8-bit constant codes."""
+    n = img.shape[0] * img.shape[1]
+    kr, kb = coeffs(colorspace)
+    grid, block = _grid1(n)
+    _k("colorize")(grid, block, (img, np.int32(n), np.float32(kr), np.float32(kb), np.float32(yuv[0]),
+                                 np.float32(yuv[1]), np.float32(yuv[2]), np.float32(mix),
+                                 np.int32(1 if quant else 0)))
+
+
+def outline(img: cp.ndarray, thickness: float, color: tuple[int, int, int, int]) -> cp.ndarray:
+    """MLT outline filter; ``thickness`` in this picture's pixels, ``color`` 8-bit RGBA."""
+    h, w = img.shape[:2]
+    a8 = cp.rint(cp.clip(img[..., 3], 0.0, 1.0) * 255.0).astype(cp.uint8)
+    out = cp.empty_like(img)
+    R = int(thickness + 0.5)
+    R2 = int(thickness * thickness + 0.5)
+    grid, block = _grid2(w, h, 16, 16)
+    _k("outline")(grid, block, (img, cp.ascontiguousarray(a8), out, np.int32(w), np.int32(h),
+                                np.int32(R), np.int32(R2), *(np.float32(c) for c in color)))
+    return out
 
 
 def color_matrix(img: cp.ndarray, m: np.ndarray):
